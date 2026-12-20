@@ -23,7 +23,7 @@
 #include <linux/vt.h>
 #endif
 #ifdef __zinnia__
-#include <sys/console.h>
+#include <zinnia/console.h>
 #endif
 
 #include "vt.h"
