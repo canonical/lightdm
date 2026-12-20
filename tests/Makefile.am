@@ -23,6 +23,7 @@ TESTS = \
 	test-autologin \
 	test-autologin-pam \
 	test-autologin-pam-config \
+	test-autologin-unknown-user \
 	test-autologin-in-background \
 	test-autologin-guest-in-background \
 	test-autologin-timeout-in-background \
@@ -411,6 +412,7 @@ EXTRA_DIST = \
 	scripts/autologin-invalid-greeter.conf \
 	scripts/autologin-pam.conf \
 	scripts/autologin-pam-config.conf \
+	scripts/autologin-unknown-user.conf \
 	scripts/autologin-invalid-session.conf \
 	scripts/autologin-invalid-user.conf \
 	scripts/autologin-logout.conf \
