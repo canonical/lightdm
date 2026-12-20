@@ -20,7 +20,9 @@
 #include <security/pam_appl.h>
 #include <fcntl.h>
 #include <dlfcn.h>
+#if HAVE_UTMP_H
 #include <utmp.h>
+#endif
 #include <utmpx.h>
 #ifdef __linux__
 #include <linux/vt.h>
@@ -1637,15 +1639,15 @@ endutxent (void)
 {
 }
 
-void
-updwtmp (const char *wtmp_file, const struct utmp *ut)
+static void
+notify_wtmp (const char *wtmp_file, short type, const char *line, const char *id, const char *user, const char *host)
 {
     connect_status ();
     if (g_key_file_get_boolean (config, "test-utmp-config", "check-events", NULL))
     {
         g_autoptr(GString) status = g_string_new ("WTMP");
         g_string_append_printf (status, " FILE=%s", wtmp_file);
-        switch (ut->ut_type)
+        switch (type)
         {
         case INIT_PROCESS:
             g_string_append_printf (status, " TYPE=INIT_PROCESS");
@@ -1660,18 +1662,28 @@ updwtmp (const char *wtmp_file, const struct utmp *ut)
             g_string_append_printf (status, " TYPE=DEAD_PROCESS");
             break;
         default:
-            g_string_append_printf (status, " TYPE=%d", ut->ut_type);
+            g_string_append_printf (status, " TYPE=%d", type);
         }
-        if (ut->ut_line)
-            g_string_append_printf (status, " LINE=%s", ut->ut_line);
-        if (ut->ut_id)
-            g_string_append_printf (status, " ID=%s", ut->ut_id);
-        if (ut->ut_user)
-            g_string_append_printf (status, " USER=%s", ut->ut_user);
-        if (ut->ut_host)
-            g_string_append_printf (status, " HOST=%s", ut->ut_host);
+        g_string_append_printf (status, " LINE=%s", line);
+        g_string_append_printf (status, " ID=%s", id);
+        g_string_append_printf (status, " USER=%s", user);
+        g_string_append_printf (status, " HOST=%s", host);
         status_notify ("%s", status->str);
     }
+}
+
+#if HAVE_UTMP_H
+void
+updwtmp (const char *wtmp_file, const struct utmp *ut)
+{
+    notify_wtmp (wtmp_file, ut->ut_type, ut->ut_line, ut->ut_id, ut->ut_user, ut->ut_host);
+}
+#endif
+
+void
+updwtmpx (const char *wtmp_file, const struct utmpx *ut)
+{
+    notify_wtmp (wtmp_file, ut->ut_type, ut->ut_line, ut->ut_id, ut->ut_user, ut->ut_host);
 }
 
 struct xcb_connection_t

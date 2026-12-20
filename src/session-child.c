@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+
 #include <config.h>
 
 #include <stdlib.h>
@@ -13,7 +15,9 @@
 #include <grp.h>
 #include <glib.h>
 #include <security/pam_appl.h>
+#if HAVE_UTMP_H
 #include <utmp.h>
+#endif
 #include <utmpx.h>
 #include <sys/mman.h>
 #include <sys/time.h>
@@ -201,22 +205,25 @@ read_xauth (void)
 static void
 lightdm_updwtmpx (const gchar *wtmp_file, struct utmpx *ut)
 {
+#if HAVE_UPDWTMPX
+    updwtmpx (wtmp_file, ut);
+#elif HAVE_UPDWTMP && HAVE_UTMP_H
     struct utmp u;
     memset (&u, 0, sizeof (u));
     u.ut_type = ut->ut_type;
     u.ut_pid = ut->ut_pid;
-    if (ut->ut_line)
-        strncpy (u.ut_line, ut->ut_line, sizeof (u.ut_line));
-    if (ut->ut_id)
-        strncpy (u.ut_id, ut->ut_id, sizeof (u.ut_id));
-    if (ut->ut_user)
-        strncpy (u.ut_user, ut->ut_user, sizeof (u.ut_user));
-    if (ut->ut_host)
-        strncpy (u.ut_host, ut->ut_host, sizeof (u.ut_host));
+    strncpy (u.ut_line, ut->ut_line, sizeof (u.ut_line));
+    strncpy (u.ut_id, ut->ut_id, sizeof (u.ut_id));
+    strncpy (u.ut_user, ut->ut_user, sizeof (u.ut_user));
+    strncpy (u.ut_host, ut->ut_host, sizeof (u.ut_host));
     u.ut_tv.tv_sec = ut->ut_tv.tv_sec;
     u.ut_tv.tv_usec = ut->ut_tv.tv_usec;
 
     updwtmp (wtmp_file, &u);
+#else
+    (void) wtmp_file;
+    (void) ut;
+#endif
 }
 
 #if HAVE_LIBAUDIT

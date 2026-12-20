@@ -48,7 +48,11 @@ AC_CHECK_HEADERS(security/pam_appl.h, [], AC_MSG_ERROR(PAM not found))
 
 AC_CHECK_HEADERS(gcrypt.h, [], AC_MSG_ERROR(libgcrypt not found))
 
-AC_CHECK_FUNCS(setresgid setresuid setusercontext clearenv __getgroups_chk)
+AC_CHECK_HEADERS(utmpx.h, [], AC_MSG_ERROR(utmpx.h not found))
+
+AC_CHECK_HEADERS(utmp.h)
+
+AC_CHECK_FUNCS(setresgid setresuid setusercontext clearenv __getgroups_chk updwtmp updwtmpx)
 
 PKG_CHECK_MODULES(LIGHTDM, [
     glib-2.0 >= 2.44
