@@ -810,6 +810,8 @@ main (int argc, char **argv)
         config_set_string (config_get_instance (), "Seat:*", "user-session", DEFAULT_USER_SESSION);
     if (!config_has_key (config_get_instance (), "Seat:*", "session-wrapper"))
         config_set_string (config_get_instance (), "Seat:*", "session-wrapper", "lightdm-session");
+    if (!config_has_key (config_get_instance (), "Seat:*", "shutdown-greeter-delay"))
+        config_set_integer (config_get_instance (), "Seat:*", "shutdown-greeter-delay", 10);
     if (!config_has_key (config_get_instance (), "LightDM", "log-directory"))
         config_set_string (config_get_instance (), "LightDM", "log-directory", default_log_dir);
     if (!config_has_key (config_get_instance (), "LightDM", "run-directory"))

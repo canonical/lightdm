@@ -13,6 +13,8 @@
 #include <string.h>
 #include <sys/wait.h>
 
+#include <gio/gio.h>
+
 #include "seat.h"
 #include "configuration.h"
 #include "guest-account.h"
@@ -71,6 +73,12 @@ typedef struct
 
     /* The greeter to be started to replace the current one */
     GreeterSession *replacement_greeter;
+
+    /* Greeter start held back while logind is preparing to shut down */
+    gboolean deferred_greeter_pending;
+    guint deferred_greeter_timer_id;
+    guint prepare_shutdown_watch_id;
+    GDBusConnection *prepare_shutdown_connection;
 } SeatPrivate;
 
 static void seat_logger_iface_init (LoggerInterface *iface);
@@ -466,6 +474,170 @@ check_stopped (Seat *seat)
     }
 }
 
+/* Read login1 PreparingForShutdown. Failure means "not shutting down":
+ * logind may be absent (non-systemd systems, tests without login1). */
+static gboolean
+login1_is_preparing_for_shutdown (void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(GDBusConnection) connection = g_bus_get_sync (G_BUS_TYPE_SYSTEM, NULL, &error);
+    if (!connection)
+    {
+        g_debug ("Failed to get system bus while checking PreparingForShutdown: %s",
+                 error ? error->message : "unknown error");
+        return FALSE;
+    }
+
+    g_autoptr(GVariant) result = g_dbus_connection_call_sync (connection,
+                                                              "org.freedesktop.login1",
+                                                              "/org/freedesktop/login1",
+                                                              "org.freedesktop.DBus.Properties",
+                                                              "Get",
+                                                              g_variant_new ("(ss)", "org.freedesktop.login1.Manager", "PreparingForShutdown"),
+                                                              G_VARIANT_TYPE ("(v)"),
+                                                              G_DBUS_CALL_FLAGS_NONE,
+                                                              -1,
+                                                              NULL,
+                                                              &error);
+    if (!result)
+    {
+        g_debug ("Failed to read login1 PreparingForShutdown: %s",
+                 error ? error->message : "unknown error");
+        return FALSE;
+    }
+
+    g_autoptr(GVariant) value = NULL;
+    g_variant_get (result, "(v)", &value);
+    if (!value || !g_variant_is_of_type (value, G_VARIANT_TYPE_BOOLEAN))
+        return FALSE;
+
+    return g_variant_get_boolean (value);
+}
+
+/* Drop a deferred greeter without starting it. */
+static void
+seat_cancel_deferred_greeter (Seat *seat)
+{
+    SeatPrivate *priv = seat_get_instance_private (seat);
+    guint timer_id = priv->deferred_greeter_timer_id;
+    guint watch_id = priv->prepare_shutdown_watch_id;
+    GDBusConnection *connection = priv->prepare_shutdown_connection;
+
+    priv->deferred_greeter_pending = FALSE;
+    priv->deferred_greeter_timer_id = 0;
+    priv->prepare_shutdown_watch_id = 0;
+    priv->prepare_shutdown_connection = NULL;
+
+    if (timer_id)
+        g_source_remove (timer_id);
+    if (connection && watch_id)
+        g_dbus_connection_signal_unsubscribe (connection, watch_id);
+    g_clear_object (&connection);
+}
+
+/* End the wait and start the greeter, unless the seat is going away. */
+static void
+seat_resume_deferred_greeter (Seat *seat, const gchar *reason)
+{
+    SeatPrivate *priv = seat_get_instance_private (seat);
+
+    if (!priv->deferred_greeter_pending)
+        return;
+
+    seat_cancel_deferred_greeter (seat);
+    if (priv->stopping || priv->stopped)
+        return;
+
+    l_debug (seat, "%s, starting greeter", reason);
+    if (!seat_switch_to_greeter (seat))
+    {
+        l_debug (seat, "Stopping; failed to start a greeter");
+        seat_stop (seat);
+    }
+}
+
+/* PrepareForShutdown(false) means shutdown was cancelled. */
+static void
+prepare_for_shutdown_cb (GDBusConnection *connection,
+                         const gchar *sender_name,
+                         const gchar *object_path,
+                         const gchar *interface_name,
+                         const gchar *signal_name,
+                         GVariant *parameters,
+                         gpointer user_data)
+{
+    gboolean starting = TRUE;
+
+    if (!parameters || !g_variant_is_of_type (parameters, G_VARIANT_TYPE ("(b)")))
+        return;
+
+    g_variant_get (parameters, "(b)", &starting);
+    if (starting)
+        return;
+
+    seat_resume_deferred_greeter (user_data, "Shutdown was cancelled");
+}
+
+static gboolean
+deferred_greeter_timeout_cb (gpointer user_data)
+{
+    Seat *seat = user_data;
+    SeatPrivate *priv = seat_get_instance_private (seat);
+
+    priv->deferred_greeter_timer_id = 0;
+    seat_resume_deferred_greeter (seat, "Shutdown greeter delay elapsed");
+    return G_SOURCE_REMOVE;
+}
+
+/* Hold the greeter back while logind is preparing to power off or reboot.
+ * Returns TRUE when the caller must not start a greeter. */
+static gboolean
+seat_defer_greeter_for_shutdown (Seat *seat)
+{
+    SeatPrivate *priv = seat_get_instance_private (seat);
+    g_autoptr(GError) error = NULL;
+    gint delay = seat_get_integer_property (seat, "shutdown-greeter-delay");
+
+    if (priv->stopping || priv->stopped)
+        return FALSE;
+
+    if (priv->deferred_greeter_pending)
+        return TRUE;
+
+    /* No logind, or logind is not shutting down: a normal logout. */
+    if (delay <= 0 || !login1_is_preparing_for_shutdown ())
+        return FALSE;
+
+    priv->prepare_shutdown_connection = g_bus_get_sync (G_BUS_TYPE_SYSTEM, NULL, &error);
+    if (priv->prepare_shutdown_connection)
+    {
+        priv->prepare_shutdown_watch_id = g_dbus_connection_signal_subscribe (priv->prepare_shutdown_connection,
+                                                                              "org.freedesktop.login1",
+                                                                              "org.freedesktop.login1.Manager",
+                                                                              "PrepareForShutdown",
+                                                                              "/org/freedesktop/login1",
+                                                                              NULL,
+                                                                              G_DBUS_SIGNAL_FLAGS_NONE,
+                                                                              prepare_for_shutdown_cb,
+                                                                              g_object_ref (seat),
+                                                                              g_object_unref);
+    }
+    else
+    {
+        l_debug (seat, "Failed to watch PrepareForShutdown: %s",
+                 error ? error->message : "unknown error");
+    }
+
+    priv->deferred_greeter_timer_id = g_timeout_add_seconds_full (G_PRIORITY_DEFAULT,
+                                                                  delay,
+                                                                  deferred_greeter_timeout_cb,
+                                                                  g_object_ref (seat),
+                                                                  g_object_unref);
+    priv->deferred_greeter_pending = TRUE;
+    l_debug (seat, "logind is preparing for shutdown, delaying greeter for %d seconds", delay);
+    return TRUE;
+}
+
 static void
 display_server_stopped_cb (DisplayServer *display_server, Seat *seat)
 {
@@ -520,11 +692,14 @@ display_server_stopped_cb (DisplayServer *display_server, Seat *seat)
         Session *active_session = seat_get_active_session (seat);
         if (!active_session || session_get_display_server (active_session) == display_server)
         {
-            l_debug (seat, "Active display server stopped, starting greeter");
-            if (!seat_switch_to_greeter (seat))
+            if (!seat_defer_greeter_for_shutdown (seat))
             {
-                l_debug (seat, "Stopping; failed to start a greeter");
-                seat_stop (seat);
+                l_debug (seat, "Active display server stopped, starting greeter");
+                if (!seat_switch_to_greeter (seat))
+                {
+                    l_debug (seat, "Stopping; failed to start a greeter");
+                    seat_stop (seat);
+                }
             }
         }
     }
@@ -864,11 +1039,14 @@ session_stopped_cb (Session *session, Seat *seat)
     /* If we were the active session, switch to a greeter */
     else if (!IS_GREETER_SESSION (session) && session == seat_get_active_session (seat))
     {
-        l_debug (seat, "Active session stopped, starting greeter");
-        if (!seat_switch_to_greeter (seat))
+        if (!seat_defer_greeter_for_shutdown (seat))
         {
-            l_debug (seat, "Stopping; failed to start a greeter");
-            seat_stop (seat);
+            l_debug (seat, "Active session stopped, starting greeter");
+            if (!seat_switch_to_greeter (seat))
+            {
+                l_debug (seat, "Stopping; failed to start a greeter");
+                seat_stop (seat);
+            }
         }
     }
 
@@ -1687,6 +1865,7 @@ seat_stop (Seat *seat)
 
     l_debug (seat, "Stopping");
     priv->stopping = TRUE;
+    seat_cancel_deferred_greeter (seat);
     SEAT_GET_CLASS (seat)->stop (seat);
 }
 
@@ -1928,6 +2107,7 @@ seat_finalize (GObject *object)
     Seat *self = SEAT (object);
     SeatPrivate *priv = seat_get_instance_private (SEAT (self));
 
+    seat_cancel_deferred_greeter (self);
     g_free (priv->name);
     g_hash_table_unref (priv->properties);
     for (GList *link = priv->display_servers; link; link = link->next)

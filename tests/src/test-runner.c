@@ -132,6 +132,7 @@ typedef struct
 } Login1Seat;
 
 static GList *login1_seats = NULL;
+static gboolean login1_preparing_for_shutdown = FALSE;
 
 static Login1Seat *add_login1_seat (GDBusConnection *connection, const gchar *id, gboolean emit_signal);
 static Login1Seat *find_login1_seat (const gchar *id);
@@ -593,6 +594,21 @@ handle_command (const gchar *command)
     {
         const gchar *id = g_hash_table_lookup (params, "ID");
         remove_login1_seat (dbus_conn, id);
+    }
+    else if (strcmp (name, "LOGIN1-PREPARE-FOR-SHUTDOWN") == 0)
+    {
+        const gchar *active = g_hash_table_lookup (params, "ACTIVE");
+        login1_preparing_for_shutdown = g_strcmp0 (active, "TRUE") == 0;
+
+        g_autoptr(GError) error = NULL;
+        if (!g_dbus_connection_emit_signal (dbus_conn,
+                                            NULL,
+                                            "/org/freedesktop/login1",
+                                            "org.freedesktop.login1.Manager",
+                                            "PrepareForShutdown",
+                                            g_variant_new ("(b)", login1_preparing_for_shutdown),
+                                            &error))
+            g_warning ("Failed to emit PrepareForShutdown: %s", error->message);
     }
     else if (strcmp (name, "LIST-SEATS") == 0)
     {
@@ -1722,6 +1738,21 @@ find_login1_session (const gchar *id)
     return NULL;
 }
 
+static GVariant *
+handle_login1_get_property (GDBusConnection       *connection,
+                            const gchar           *sender,
+                            const gchar           *object_path,
+                            const gchar           *interface_name,
+                            const gchar           *property_name,
+                            GError               **error,
+                            gpointer               user_data)
+{
+    if (strcmp (property_name, "PreparingForShutdown") == 0)
+        return g_variant_new_boolean (login1_preparing_for_shutdown);
+
+    return NULL;
+}
+
 static void
 handle_login1_call (GDBusConnection       *connection,
                     const gchar           *sender,
@@ -1927,6 +1958,10 @@ login1_name_acquired_cb (GDBusConnection *connection,
         "    <method name='Hibernate'>"
         "      <arg name='interactive' direction='in' type='b'/>"
         "    </method>"
+        "    <property name='PreparingForShutdown' type='b' access='read'/>"
+        "    <signal name='PrepareForShutdown'>"
+        "      <arg name='start' type='b'/>"
+        "    </signal>"
         "    <signal name='SeatNew'>"
         "      <arg name='seat' type='so'/>"
         "    </signal>"
@@ -1945,6 +1980,7 @@ login1_name_acquired_cb (GDBusConnection *connection,
     static const GDBusInterfaceVTable login1_vtable =
     {
         handle_login1_call,
+        handle_login1_get_property,
     };
     if (g_dbus_connection_register_object (connection,
                                            "/org/freedesktop/login1",
