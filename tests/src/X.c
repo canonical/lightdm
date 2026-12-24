@@ -100,6 +100,12 @@ static gboolean
 sigterm_cb (gpointer user_data)
 {
     status_notify ("%s TERMINATE SIGNAL=%d", id, SIGTERM);
+    gint delay_ms = g_key_file_get_integer (config, "test-xserver-config", "termination-delay-ms", NULL);
+    if (delay_ms > 0)
+    {
+        g_usleep ((gulong) delay_ms * 1000);
+        status_notify ("%s EXITING", id);
+    }
     quit (EXIT_SUCCESS);
     return TRUE;
 }

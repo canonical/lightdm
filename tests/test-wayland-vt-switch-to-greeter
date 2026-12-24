@@ -1,0 +1,3 @@
+#!/bin/sh
+[ "$(uname -s)" = Linux ] || exit 77
+./src/dbus-env ./src/test-runner wayland-vt-switch-to-greeter test-gobject-greeter

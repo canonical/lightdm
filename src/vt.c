@@ -21,6 +21,7 @@
 #endif
 #ifdef __linux__
 #include <linux/vt.h>
+#include <linux/kd.h>
 #endif
 #ifdef __zinnia__
 #include <zinnia/console.h>
@@ -100,6 +101,24 @@ vt_get_active (void)
     return active;
 #else
     return -1;
+#endif
+}
+
+gboolean
+vt_is_in_text_mode (gint number)
+{
+#ifdef __linux__
+    g_autofree gchar *path = g_strdup_printf ("/dev/tty%d", number);
+    int fd = open (path, O_RDONLY | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0)
+        return FALSE;
+
+    int mode;
+    gboolean text_mode = ioctl (fd, KDGETMODE, &mode) == 0 && mode == KD_TEXT;
+    close (fd);
+    return text_mode;
+#else
+    return FALSE;
 #endif
 }
 

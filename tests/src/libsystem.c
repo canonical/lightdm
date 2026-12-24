@@ -24,6 +24,7 @@
 #include <utmpx.h>
 #ifdef __linux__
 #include <linux/vt.h>
+#include <linux/kd.h>
 #endif
 #include <glib.h>
 #include <xcb/xcb.h>
@@ -38,6 +39,9 @@
 #define LOGIN_PROMPT "login:"
 
 static int tty_fd = -1;
+#ifdef __linux__
+static int wayland_tty_fd = -1;
+#endif
 
 static GList *user_entries = NULL;
 static GList *getpwent_link = NULL;
@@ -262,6 +266,16 @@ open_wrapper (const char *func, const char *pathname, int flags, mode_t mode)
         return tty_fd;
     }
 
+    if (g_str_has_prefix (pathname, "/dev/tty") && g_ascii_isdigit (pathname[8]))
+    {
+        connect_status ();
+        if (g_key_file_get_boolean (config, "test-vt-config", "enabled", NULL))
+        {
+            wayland_tty_fd = _open ("/dev/null", flags, mode);
+            return wayland_tty_fd;
+        }
+    }
+
     g_autofree gchar *new_path = redirect_path (pathname);
     return _open (new_path, flags, mode);
 }
@@ -449,6 +463,22 @@ ioctl (int d, unsigned long request, ...)
 {
     int (*_ioctl) (int d, int request, ...) = dlsym (RTLD_NEXT, "ioctl");
 
+    if (d >= 0 && d == wayland_tty_fd)
+    {
+        if (request == KDGETMODE)
+        {
+            g_autofree gchar *path = g_build_filename (g_getenv ("LIGHTDM_TEST_ROOT"), "wayland-graphics", NULL);
+            va_list ap;
+            va_start (ap, request);
+            *va_arg (ap, int *) = g_file_test (path, G_FILE_TEST_EXISTS) ? KD_GRAPHICS : KD_TEXT;
+            va_end (ap);
+            return 0;
+        }
+        status_notify ("VT UNEXPECTED-IOCTL REQUEST=%lu", request);
+        errno = ENOTTY;
+        return -1;
+    }
+
     if (d > 0 && d == tty_fd)
     {
         va_list ap;
@@ -458,6 +488,16 @@ ioctl (int d, unsigned long request, ...)
             va_start (ap, request);
             struct vt_stat *vt_state = va_arg (ap, struct vt_stat *);
             va_end (ap);
+            if (config && g_key_file_get_boolean (config, "test-vt-config", "enabled", NULL))
+            {
+                g_autofree gchar *path = g_build_filename (g_getenv ("LIGHTDM_TEST_ROOT"), "requested-vt", NULL);
+                g_autofree gchar *vt = NULL;
+                if (g_file_get_contents (path, &vt, NULL, NULL) && unlink (path) == 0)
+                {
+                    active_vt = atoi (vt);
+                    status_notify ("VT SWITCH VT=%d", active_vt);
+                }
+            }
             vt_state->v_active = active_vt;
             break;
         case VT_ACTIVATE:
@@ -686,6 +726,8 @@ sendto (int sockfd, const void *buf, size_t len, int flags, const struct sockadd
 int
 close (int fd)
 {
+    if (fd == wayland_tty_fd)
+        wayland_tty_fd = -1;
     if (fd > 0 && fd == tty_fd)
         return 0;
 

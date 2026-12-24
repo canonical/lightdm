@@ -81,6 +81,13 @@ request_cb (const gchar *name, GHashTable *params)
     if (strcmp (name, "LOGOUT") == 0)
         exit (EXIT_SUCCESS);
 
+    else if (strcmp (name, "SET-GRAPHICS-MODE") == 0)
+    {
+        g_autofree gchar *path = g_build_filename (g_getenv ("LIGHTDM_TEST_ROOT"), "wayland-graphics", NULL);
+        if (g_file_set_contents (path, "", 0, NULL))
+            status_notify ("%s GRAPHICS-READY", session_id);
+    }
+
     else if (strcmp (name, "CRASH") == 0)
         kill (getpid (), SIGSEGV);
 

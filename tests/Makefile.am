@@ -253,7 +253,17 @@ TESTS = \
 	test-unity \
 	test-wayland-autologin \
 	test-wayland-greeter \
+	test-wayland-greeter-vt \
+	test-wayland-greeter-vt-source-exit \
 	test-wayland-session \
+	test-wayland-vt-timeout \
+	test-wayland-vt-greeter-crash \
+	test-wayland-vt-resume-on-return \
+	test-wayland-vt-early-exit \
+	test-wayland-vt-switch-back \
+	test-wayland-vt-switch-to-greeter \
+	test-wayland-vt-exit-while-away \
+	test-wayland-vt-ready \
 	test-invalid-seat \
 	test-seatdefaults-still-supported \
 	test-change-home-dir-on-session
@@ -615,7 +625,17 @@ EXTRA_DIST = \
 	scripts/vnc-open-file-descriptors.conf \
 	scripts/wayland-autologin.conf \
 	scripts/wayland-greeter.conf \
+	scripts/wayland-greeter-vt.conf \
+	scripts/wayland-greeter-vt-source-exit.conf \
 	scripts/wayland-session.conf \
+	scripts/wayland-vt-timeout.conf \
+	scripts/wayland-vt-greeter-crash.conf \
+	scripts/wayland-vt-resume-on-return.conf \
+	scripts/wayland-vt-early-exit.conf \
+	scripts/wayland-vt-switch-back.conf \
+	scripts/wayland-vt-switch-to-greeter.conf \
+	scripts/wayland-vt-exit-while-away.conf \
+	scripts/wayland-vt-ready.conf \
 	scripts/xauthority.conf \
 	scripts/xdg-current-desktop.conf \
 	scripts/xdg-current-desktop-legacy.conf \

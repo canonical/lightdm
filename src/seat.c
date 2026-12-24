@@ -18,6 +18,12 @@
 #include "guest-account.h"
 #include "greeter-session.h"
 #include "session-config.h"
+#include "wayland-session.h"
+#include "vt.h"
+
+#define VT_POLL_INTERVAL_MS 25
+#define INACTIVE_VT_POLL_INTERVAL_MS 250
+#define VT_READY_TIMEOUT_US (2 * G_TIME_SPAN_SECOND)
 
 enum {
     SESSION_ADDED,
@@ -59,6 +65,12 @@ typedef struct
 
     /* The session to set active when it starts */
     Session *session_to_activate;
+    Session *waiting_for_vt;
+    Session *vt_greeter;
+    DisplayServer *vt_source_display;
+    gint vt_source_number;
+    guint vt_poll_source;
+    gint64 vt_deadline;
 
     /* TRUE once we have started */
     gboolean started;
@@ -247,6 +259,30 @@ set_greeter_idle (gpointer greeter)
     return FALSE;
 }
 
+static void
+cancel_vt_wait (SeatPrivate *priv)
+{
+    if (priv->vt_poll_source)
+    {
+        g_source_remove (priv->vt_poll_source);
+        priv->vt_poll_source = 0;
+    }
+    if (priv->waiting_for_vt && priv->waiting_for_vt == priv->session_to_activate)
+        g_clear_object (&priv->session_to_activate);
+    priv->waiting_for_vt = NULL;
+    priv->vt_greeter = NULL;
+    g_clear_object (&priv->vt_source_display);
+}
+
+static void
+lock_superseded_vt_session (SeatPrivate *priv, Session *next_session)
+{
+    Session *session = priv->waiting_for_vt;
+    if (session && !IS_GREETER_SESSION (session) && session != next_session && session != priv->active_session &&
+        !session_get_is_stopping (session))
+        session_lock (session);
+}
+
 void
 seat_set_active_session (Seat *seat, Session *session)
 {
@@ -254,6 +290,18 @@ seat_set_active_session (Seat *seat, Session *session)
 
     g_return_if_fail (seat != NULL);
 
+    if (priv->vt_poll_source && session == priv->waiting_for_vt && IS_GREETER_SESSION (session))
+        return;
+
+    lock_superseded_vt_session (priv, session);
+    if (session == priv->vt_greeter && priv->waiting_for_vt)
+    {
+        if (priv->session_to_activate == priv->waiting_for_vt)
+            g_clear_object (&priv->session_to_activate);
+        priv->waiting_for_vt = NULL;
+    }
+    else if (session != priv->vt_greeter)
+        cancel_vt_wait (priv);
     SEAT_GET_CLASS (seat)->set_active_session (seat, session);
 
     /* Stop any greeters */
@@ -518,7 +566,13 @@ display_server_stopped_cb (DisplayServer *display_server, Seat *seat)
     {
         /* If we were the active session, switch to a greeter */
         Session *active_session = seat_get_active_session (seat);
-        if (!active_session || session_get_display_server (active_session) == display_server)
+        gboolean restart_greeter = !active_session || session_get_display_server (active_session) == display_server;
+        if (priv->waiting_for_vt && priv->waiting_for_vt == priv->session_to_activate &&
+            display_server == priv->vt_source_display)
+            restart_greeter = FALSE;
+        else if (!active_session && priv->vt_greeter && !priv->waiting_for_vt)
+            restart_greeter = vt_get_active () == display_server_get_vt (display_server);
+        if (restart_greeter)
         {
             l_debug (seat, "Active display server stopped, starting greeter");
             if (!seat_switch_to_greeter (seat))
@@ -663,6 +717,87 @@ start_session (Seat *seat, Session *session)
     switch_to_greeter_from_failed_session (seat, session);
 }
 
+static gboolean
+poll_wayland_vt (gpointer data)
+{
+    Seat *seat = SEAT (data);
+    SeatPrivate *priv = seat_get_instance_private (seat);
+    Session *session = priv->waiting_for_vt;
+    if (session && session != priv->session_to_activate)
+    {
+        lock_superseded_vt_session (priv, priv->session_to_activate);
+        priv->vt_poll_source = 0;
+        cancel_vt_wait (priv);
+        return G_SOURCE_REMOVE;
+    }
+
+    gint active = vt_get_active ();
+    gint vt = session ? display_server_get_vt (session_get_display_server (session)) : -1;
+
+    if (active > 0 && active != priv->vt_source_number && active != vt)
+    {
+        priv->vt_poll_source = g_timeout_add (INACTIVE_VT_POLL_INTERVAL_MS, poll_wayland_vt, seat);
+        return G_SOURCE_REMOVE;
+    }
+
+    if (!session)
+    {
+        Session *greeter_session = priv->vt_greeter;
+        Greeter *greeter = greeter_session_get_greeter (GREETER_SESSION (greeter_session));
+        priv->vt_poll_source = 0;
+        cancel_vt_wait (priv);
+        if (greeter_get_resettable (greeter))
+            greeter_reset (greeter);
+        else
+            session_stop (greeter_session);
+        return G_SOURCE_REMOVE;
+    }
+
+    if (session_get_is_stopping (session))
+        return G_SOURCE_CONTINUE;
+    if (display_server_get_is_stopping (priv->vt_source_display) &&
+        g_list_find (priv->display_servers, priv->vt_source_display))
+        return G_SOURCE_CONTINUE;
+    if ((priv->vt_greeter || IS_GREETER_SESSION (session)) && active != vt && g_get_monotonic_time () < priv->vt_deadline && vt_is_in_text_mode (vt))
+        return G_SOURCE_CONTINUE;
+
+    priv->vt_poll_source = 0;
+    seat_set_active_session (seat, session);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+activate_started_session (Seat *seat, Session *session)
+{
+    SeatPrivate *priv = seat_get_instance_private (seat);
+    DisplayServer *server = session_get_display_server (session);
+    lock_superseded_vt_session (priv, session);
+    cancel_vt_wait (priv);
+    if (IS_WAYLAND_SESSION (server))
+    {
+        gint vt = display_server_get_vt (server);
+        Session *source = vt > 0 ? seat_get_active_session (seat) : NULL;
+        DisplayServer *source_display = source ? session_get_display_server (source) : NULL;
+        if (source_display && IS_GREETER_SESSION (source) != IS_GREETER_SESSION (session) &&
+            display_server_get_vt (source_display) != vt && vt_is_in_text_mode (vt))
+        {
+            if (IS_GREETER_SESSION (source))
+                priv->vt_greeter = source;
+            else
+                session_lock (source);
+            priv->waiting_for_vt = session;
+            priv->vt_source_display = g_object_ref (source_display);
+            priv->vt_source_number = display_server_get_vt (source_display);
+            priv->vt_deadline = g_get_monotonic_time () + VT_READY_TIMEOUT_US;
+            priv->vt_poll_source = g_timeout_add (VT_POLL_INTERVAL_MS, poll_wayland_vt, seat);
+            return;
+        }
+    }
+
+    seat_set_active_session (seat, session);
+    g_clear_object (&priv->session_to_activate);
+}
+
 static void
 run_session (Seat *seat, Session *session)
 {
@@ -688,13 +823,8 @@ run_session (Seat *seat, Session *session)
 
     session_run (session);
 
-    // FIXME: Wait until the session is ready
-
     if (session == priv->session_to_activate)
-    {
-        seat_set_active_session (seat, session);
-        g_clear_object (&priv->session_to_activate);
-    }
+        activate_started_session (seat, session);
     else if (priv->active_session)
     {
         /* Multiple sessions can theoretically be on the same VT (especially
@@ -776,6 +906,13 @@ static void
 session_stopped_cb (Session *session, Seat *seat)
 {
     SeatPrivate *priv = seat_get_instance_private (seat);
+
+    if (priv->vt_greeter == session && priv->waiting_for_vt && priv->session_to_activate == priv->waiting_for_vt)
+        priv->vt_greeter = NULL;
+    else if (priv->waiting_for_vt == session && priv->session_to_activate == session && priv->vt_greeter)
+        priv->waiting_for_vt = NULL;
+    else if (priv->waiting_for_vt == session || priv->vt_greeter == session)
+        cancel_vt_wait (priv);
 
     l_debug (seat, "Session stopped");
 
@@ -1686,6 +1823,7 @@ seat_stop (Seat *seat)
         return;
 
     l_debug (seat, "Stopping");
+    cancel_vt_wait (priv);
     priv->stopping = TRUE;
     SEAT_GET_CLASS (seat)->stop (seat);
 }
@@ -1928,6 +2066,7 @@ seat_finalize (GObject *object)
     Seat *self = SEAT (object);
     SeatPrivate *priv = seat_get_instance_private (SEAT (self));
 
+    cancel_vt_wait (priv);
     g_free (priv->name);
     g_hash_table_unref (priv->properties);
     for (GList *link = priv->display_servers; link; link = link->next)

@@ -82,6 +82,7 @@ typedef struct
  */
 static GList *script = NULL;
 static guint status_timeout = 0;
+static gint64 deadline;
 static gchar *temp_dir = NULL;
 static int service_count;
 typedef struct
@@ -500,6 +501,24 @@ handle_command (const gchar *command)
         lightdm_process = watch_process (lightdm_pid);
 
         check_status ("RUNNER DAEMON-START");
+    }
+    else if (strcmp (name, "SET-DEADLINE") == 0)
+    {
+        const gchar *ms = g_hash_table_lookup (params, "MS");
+        g_return_if_fail (ms != NULL);
+        deadline = g_get_monotonic_time () + g_ascii_strtoll (ms, NULL, 10) * G_TIME_SPAN_MILLISECOND;
+    }
+    else if (strcmp (name, "CHECK-DEADLINE") == 0)
+    {
+        if (g_get_monotonic_time () >= deadline)
+            fail ("Deadline exceeded", NULL);
+    }
+    else if (strcmp (name, "SWITCH-VT") == 0)
+    {
+        const gchar *vt = g_hash_table_lookup (params, "VT");
+        g_autofree gchar *path = g_build_filename (temp_dir, "requested-vt", NULL);
+        if (!vt || !g_file_set_contents (path, vt, -1, NULL))
+            fail ("Cannot switch test VT", NULL);
     }
     else if (strcmp (name, "WAIT") == 0)
     {

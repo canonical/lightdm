@@ -18,6 +18,8 @@ gboolean vt_can_multi_seat (void);
 
 gint vt_get_active (void);
 
+gboolean vt_is_in_text_mode (gint number);
+
 gint vt_get_unused (void);
 
 gint vt_get_min (void);
